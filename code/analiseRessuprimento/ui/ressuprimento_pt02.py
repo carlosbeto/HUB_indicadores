@@ -376,8 +376,8 @@ def render_ressuprimento_pt02(conn: sqlite3.Connection, *, usuario: dict) -> Non
                "Exatamente 50% fica fora. Lista integral, sem Top XX.")
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Materiais críticos", len(criticos))
-    c2.metric("Com retirada planejada", retiradas["material"].nunique())
-    c3.metric("Com quantidade pendente", len(pendencias))
+    c2.metric("Quantidade de códigos pendentes de ressuprimento", retiradas["material"].nunique())
+    c3.metric("Materiais com falta de estoque para reposição", len(pendencias))
     c4.metric("Posições T001 a visitar", retiradas["posicao_t001"].nunique())
     st.caption("Um material com atendimento parcial aparece nas retiradas e nas pendências.")
 

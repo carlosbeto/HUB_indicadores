@@ -7,7 +7,6 @@ import sqlite3
 from datetime import datetime
 from pathlib import Path
 
-import pandas as pd
 
 from analiseInventarios.scripts.materiais_snapshot import (
     SAP_IN_DIR,

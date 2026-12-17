@@ -39,6 +39,7 @@ import shutil
 from openpyxl.utils import get_column_letter
 from pathlib import Path
 from datetime import datetime, date, timedelta
+from time import perf_counter
 from typing import Optional, List, Dict, Any
 
 from analiseEstoques.etl.load_dim_material_db import carregar_dim_material
@@ -572,6 +573,31 @@ def ensure_fact_snapshot(con: sqlite3.Connection):
         )
         WHERE deposito = 'MAST';
     """)
+
+    # Índice para KPIs diários de todos os depósitos.
+    # As consultas filtram por depósito e data; as duas colunas de totais
+    # deixam a soma coberta pelo índice, evitando leituras extras da tabela.
+    nome_indice_kpi = "idx_snapshot_deposito_data_totais"
+    indice_kpi_existe = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+        (nome_indice_kpi,),
+    ).fetchone()
+
+    if not indice_kpi_existe:
+        inicio_indice_kpi = perf_counter()
+        con.execute(f"""
+            CREATE INDEX {nome_indice_kpi}
+            ON fact_estoque_snapshot (
+                deposito,
+                snapshot_date,
+                qtd_total,
+                val_total
+            );
+        """)
+        print_step(
+            f"ÍNDICE KPI diário criado | {nome_indice_kpi} | "
+            f"tempo={perf_counter() - inicio_indice_kpi:.3f} s"
+        )
 
 
 def upsert_snapshot(con: sqlite3.Connection, df: pd.DataFrame, snapshot_date: str, source_file: str):
@@ -1310,6 +1336,9 @@ def backfill_kpi_diario_mes(con: sqlite3.Connection, deposito: str, d: date):
     mref = mes_ref(d)
     sd = to_date_str(d)
 
+    # Mede a consulta e o recálculo para separar o custo desta etapa no log.
+    inicio_backfill = perf_counter()
+
     # Lista todas as datas de snapshot do mês para o depósito, até a data d
     dates = con.execute("""
         SELECT snapshot_date
@@ -1319,6 +1348,11 @@ def backfill_kpi_diario_mes(con: sqlite3.Connection, deposito: str, d: date):
         ORDER BY snapshot_date;
     """, (deposito, f"{mref}-%", sd)).fetchall()
 
+    print_step(
+        f"KPI_DIARIO: início depósito={deposito} | "
+        f"snapshots_mes={len(dates)}"
+    )
+
     # fetchall -> lista de tuplas (('2026-01-02',), ...)
     for (snap_date,) in dates:
         try:
@@ -1327,6 +1361,12 @@ def backfill_kpi_diario_mes(con: sqlite3.Connection, deposito: str, d: date):
         except Exception as e:
             # Não quebra o ETL inteiro por causa de 1 dia; apenas registra
             print_step(f"KPI_DIARIO: erro em {deposito} {snap_date}: {type(e).__name__}: {e}")
+
+    print_step(
+        f"KPI_DIARIO: fim depósito={deposito} | "
+        f"snapshots_mes={len(dates)} | "
+        f"tempo={perf_counter() - inicio_backfill:.3f} s"
+    )
 
 
 def ensure_baseline(
@@ -1750,11 +1790,99 @@ def aplicar_blacklist(df: pd.DataFrame) -> pd.Series:
 # OUTPUT (Excel)
 # ============================================================
 
-def build_output(con: sqlite3.Connection, deposito: str, d: date, out_dir: Path, cfg: Dict[str, Any]) -> Path:
+def carregar_cache_dimensoes_output(
+    con: sqlite3.Connection,
+    dim_material_precarregado: Optional[pd.DataFrame] = None,
+) -> Dict[str, Any]:
+    """Lê e normaliza as dimensões usadas pelos relatórios uma única vez.
+
+    Se o ETL já forneceu o DataFrame consolidado de materiais, reutiliza-o
+    para evitar uma leitura completa de dim_material no banco compartilhado.
+    Chamadas antigas continuam funcionando e fazem a consulta normalmente.
+    """
+    ensure_dim_material_custo(con)
+
+    colunas_dim_material_cache = [
+        "material",
+        "bu",
+        "diretoria",
+        "segmento",
+        "centro_custo",
+        "centro_lucro",
+        "codigo_centro_lucro",
+        "codigo_centro_sap",
+        "processamento",
+    ]
+
+    if dim_material_precarregado is None:
+        dim_material = pd.read_sql_query(
+            """
+            SELECT
+                material,
+                bu,
+                diretoria,
+                segmento,
+                centro_custo,
+                centro_lucro,
+                codigo_centro_lucro,
+                codigo_centro_sap,
+                processamento
+            FROM dim_material;
+            """,
+            con,
+        )
+    else:
+        dim_material = dim_material_precarregado[
+            colunas_dim_material_cache
+        ].copy()
+    if not dim_material.empty:
+        dim_material["material"] = (
+            dim_material["material"]
+            .astype("string")
+            .apply(norm_material_text)
+        )
+
+    custo_meta = con.execute("""
+        SELECT
+            MAX(COALESCE(source_file,'')) AS source_file,
+            MAX(COALESCE(source_last_modified,'')) AS source_last_modified,
+            MAX(COALESCE(load_ts,'')) AS load_ts
+        FROM dim_material_custo;
+    """).fetchone()
+
+    custo_df = pd.read_sql_query(
+        "SELECT material, custo_unit FROM dim_material_custo;",
+        con,
+    )
+    if not custo_df.empty:
+        custo_df["material"] = (
+            custo_df["material"]
+            .astype("string")
+            .apply(norm_material_text)
+        )
+
+    return {
+        "dim_material": dim_material,
+        "custo_df": custo_df,
+        "custo_meta": custo_meta,
+    }
+
+
+def build_output(
+    con: sqlite3.Connection,
+    deposito: str,
+    d: date,
+    out_dir: Path,
+    cfg: Dict[str, Any],
+    dados_cacheados: Optional[Dict[str, Any]] = None,
+) -> Path:
     ensure_kpi_table(con)
     ensure_mb51_schema(con)  # garante a tabela existir antes de SELECT no build_output
 
     mref = mes_ref(d)
+    if dados_cacheados is None:
+        # Mantém compatibilidade com chamadas antigas da função.
+        dados_cacheados = carregar_cache_dimensoes_output(con)
 
     # -----------------------------
     # 1) RESUMO (KPI mensal)
@@ -1882,29 +2010,7 @@ def build_output(con: sqlite3.Connection, deposito: str, d: date, out_dir: Path,
     # - Centro de Custo vem de map_centro_lucro_centro_custo,
     #   pela combinação Centro SAP + Centro de Lucro.
     # - Mapeamentos pendentes permanecem sem Centro de Custo.
-    dim_material = pd.read_sql_query(
-        """
-        SELECT
-            material,
-            bu,
-            diretoria,
-            segmento,
-            centro_custo,
-            centro_lucro,
-            codigo_centro_lucro,
-            codigo_centro_sap,
-            processamento
-        FROM dim_material;
-        """,
-        con,
-    )
-
-    if not dim_material.empty:
-        dim_material["material"] = (
-            dim_material["material"]
-            .astype("string")
-            .apply(norm_material_text)
-        )
+    dim_material = dados_cacheados["dim_material"]
 
     base_full = base_full.merge(
         dim_material,
@@ -1927,22 +2033,15 @@ def build_output(con: sqlite3.Connection, deposito: str, d: date, out_dir: Path,
 
     # Puxa auditoria da dimensão de custo
     # (pega “o mais recente” disponível na dimensão)
-    custo_meta = con.execute("""
-        SELECT
-            MAX(COALESCE(source_file,'')) AS source_file,
-            MAX(COALESCE(source_last_modified,'')) AS source_last_modified,
-            MAX(COALESCE(load_ts,'')) AS load_ts
-        FROM dim_material_custo;
-    """).fetchone()
+    custo_meta = dados_cacheados["custo_meta"]
+    custo_df = dados_cacheados["custo_df"]
 
     custo_source_file = (custo_meta[0] or "").strip()
     custo_source_last_modified = (custo_meta[1] or "").strip()
     custo_dim_load_ts = (custo_meta[2] or "").strip()
 
-    # Carrega custos para merge
-    custo_df = pd.read_sql_query("SELECT material, custo_unit FROM dim_material_custo", con)
-    if not custo_df.empty:
-        custo_df["material"] = custo_df["material"].astype("string").apply(norm_material_text)
+    # Os custos também são reutilizados pelos outros depósitos quando o cache
+    # foi fornecido pelo fluxo principal do ETL.
     base_full = base_full.merge(custo_df, on="material", how="left")
 
     # custo_unit pode ficar NaN -> mantém NaN para cobertura, e usa 0 só no cálculo
@@ -2487,7 +2586,7 @@ def run(config_path, snapshot_date=None):
 
     print_step("DIM_MATERIAL: iniciando carga consolidada")
 
-    carregar_dim_material(
+    dim_material_cache_output = carregar_dim_material(
         db_path=db_path,
         familia_csv=familia_csv,
     )
@@ -2611,6 +2710,19 @@ def run(config_path, snapshot_date=None):
         else:
             print_step("MB51: sem dados (ok, segue sem)")
 
+        # Carrega as dimensões grandes uma vez e reutiliza o mesmo DataFrame
+        # nos outputs de MAST, MASR e WEPV.
+        inicio_cache_output = perf_counter()
+        dados_cacheados_output = carregar_cache_dimensoes_output(
+            con,
+            dim_material_precarregado=dim_material_cache_output,
+        )
+        print_step(
+            "OUTPUT: cache carregado | "
+            f"dim_material={len(dados_cacheados_output['dim_material'])} | "
+            f"custos={len(dados_cacheados_output['custo_df'])} | "
+            f"tempo={perf_counter() - inicio_cache_output:.3f} s"
+        )
 
         # ------------------------------------------------------------
         # 17) Processamento por depósito (baseline + KPI + output)
@@ -2621,20 +2733,56 @@ def run(config_path, snapshot_date=None):
             # baseline:
             # - garante baseline do mês (primeiro dia útil)
             # - pode criar 1 vez por mês e reutilizar
+            inicio_etapa = perf_counter()
             baseline_created = ensure_baseline(con, dep, d, sap_file.name) or baseline_created
+            tempo_baseline = perf_counter() - inicio_etapa
+            inicio_commit = perf_counter()
             con.commit()
+            print_step(
+                f"PERFIL ETL: depósito={dep} | etapa=baseline+commit | "
+                f"baseline={tempo_baseline:.3f} s | "
+                f"commit={perf_counter() - inicio_commit:.3f} s"
+            )
 
             # KPI mensal:
             # - calcula e grava em kpi_mensal_resumo
+            inicio_etapa = perf_counter()
             compute_and_store_kpi(con, dep, d, meta_giro)
+            tempo_kpi_mensal = perf_counter() - inicio_etapa
+            inicio_commit = perf_counter()
             con.commit()
+            print_step(
+                f"PERFIL ETL: depósito={dep} | etapa=kpi_mensal+commit | "
+                f"kpi={tempo_kpi_mensal:.3f} s | "
+                f"commit={perf_counter() - inicio_commit:.3f} s"
+            )
 
+            inicio_etapa = perf_counter()
             backfill_kpi_diario_mes(con, dep, d)
+            tempo_backfill = perf_counter() - inicio_etapa
+            inicio_commit = perf_counter()
             con.commit()
+            print_step(
+                f"PERFIL ETL: depósito={dep} | etapa=kpi_diario+commit | "
+                f"backfill={tempo_backfill:.3f} s | "
+                f"commit={perf_counter() - inicio_commit:.3f} s"
+            )
 
             # Output:
             # - gera arquivos Excel/relatórios (dependendo da implementação)
-            out_path = build_output(con, dep, d, out_root / dep, cfg)
+            inicio_output = perf_counter()
+            out_path = build_output(
+                con,
+                dep,
+                d,
+                out_root / dep,
+                cfg,
+                dados_cacheados=dados_cacheados_output,
+            )
+            print_step(
+                f"OUTPUT: processamento completo deposito={dep} | "
+                f"tempo={perf_counter() - inicio_output:.3f} s"
+            )
             con.commit()
 
             outputs[dep] = str(out_path)

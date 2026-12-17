@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 import pandas as pd
+from time import perf_counter
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DB_PATH = PROJECT_ROOT / "data_db" / "inventarios.sqlite"
@@ -284,19 +285,27 @@ def get_snapshot_dates(conn: sqlite3.Connection) -> dict[str, str]:
 # MAIN - GERAÇÃO DOS OUTPUTS
 # ------------------------------------------------------------
 def main() -> None:
+    inicio_total = perf_counter()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
     with sqlite3.connect(DB_PATH) as conn:
         # ------------------------------------------------------------
         # KPI 1) EWM - cobertura acumulada por semana (ciclo real)
         # ------------------------------------------------------------
+        inicio = perf_counter()
         df_ewm = build_ewm_cobertura(conn, "WEPV")
+        print(f"[TEMPO KPI] Consulta/cálculo EWM: {perf_counter() - inicio:.3f} s | linhas={len(df_ewm)}")
+
+        inicio = perf_counter()
         df_ewm.to_csv(OUT_DIR / "ewm_cobertura_semanal.csv", index=False, encoding="utf-8-sig")
+        print(f"[TEMPO KPI] CSV EWM: {perf_counter() - inicio:.3f} s")
 
         # ------------------------------------------------------------
         # KPIs MM por depósito (MAST / MASR)
         # ------------------------------------------------------------
+        inicio = perf_counter()
         snapshot_dates = get_snapshot_dates(conn)
+        print(f"[TEMPO KPI] Busca das datas MM: {perf_counter() - inicio:.3f} s")
 
         if not snapshot_dates:
             raise RuntimeError("Não achei snapshots em mm_snapshot para MAST/MASR.")
@@ -310,9 +319,17 @@ def main() -> None:
             if not snapshot_date:
                 continue
 
+            inicio = perf_counter()
             df_risco_dep = build_mm_risco(conn, dep, snapshot_date)
+            print(f"[TEMPO KPI] {dep} risco: {perf_counter() - inicio:.3f} s")
+
+            inicio = perf_counter()
             df_top_dep = build_mm_top(conn, dep, snapshot_date, topn=200)
+            print(f"[TEMPO KPI] {dep} TOP 200: {perf_counter() - inicio:.3f} s | linhas={len(df_top_dep)}")
+
+            inicio = perf_counter()
             df_sim_dep = build_mm_sim(conn, dep, snapshot_date)
+            print(f"[TEMPO KPI] {dep} simulação: {perf_counter() - inicio:.3f} s")
 
             if not df_risco_dep.empty:
                 riscos.append(df_risco_dep)
@@ -323,13 +340,17 @@ def main() -> None:
             if not df_sim_dep.empty:
                 sims.append(df_sim_dep)
 
+        inicio = perf_counter()
         df_risco = pd.concat(riscos, ignore_index=True) if riscos else pd.DataFrame()
         df_top = pd.concat(tops, ignore_index=True) if tops else pd.DataFrame()
         df_sim = pd.concat(sims, ignore_index=True) if sims else pd.DataFrame()
+        print(f"[TEMPO KPI] Consolidação dos DataFrames: {perf_counter() - inicio:.3f} s")
 
+        inicio = perf_counter()
         df_risco.to_csv(OUT_DIR / "mm_risco_snapshot.csv", index=False, encoding="utf-8-sig")
         df_top.to_csv(OUT_DIR / "mm_top200_valor_nao_inventariado.csv", index=False, encoding="utf-8-sig")
         df_sim.to_csv(OUT_DIR / "mm_simulacao_topN.csv", index=False, encoding="utf-8-sig")
+        print(f"[TEMPO KPI] CSVs MM: {perf_counter() - inicio:.3f} s")
 
     print("[DONE] KPIs gerados em:", str(OUT_DIR))
 
@@ -338,7 +359,9 @@ def main() -> None:
     # ------------------------------------------------------------
     report_path = OUT_DIR / "relatorio_inventarios_mm.xlsx"
 
+    inicio_excel = perf_counter()
     with pd.ExcelWriter(report_path, engine="openpyxl") as writer:
+        inicio = perf_counter()
         df_ewm.to_excel(writer, sheet_name="EWM_Cobertura", index=False)
         df_risco.to_excel(writer, sheet_name="MM_Risco", index=False)
         df_top.to_excel(writer, sheet_name="MM_Top200", index=False)
@@ -349,8 +372,11 @@ def main() -> None:
                 df_top_dep = df_top[df_top["warehouse_code"] == dep].head(100).copy()
                 if not df_top_dep.empty:
                     df_top_dep.to_excel(writer, sheet_name=f"{dep}_Top100", index=False)
+        print(f"[TEMPO KPI] Escrita das abas Excel: {perf_counter() - inicio:.3f} s")
 
+    print(f"[TEMPO KPI] Gravação e fechamento do Excel: {perf_counter() - inicio_excel:.3f} s")
     print("[OK] Excel gerado:", str(report_path))
+    print(f"[TEMPO KPI] Tempo total 03_build_kpis.py: {perf_counter() - inicio_total:.3f} s")
 
 
 if __name__ == "__main__":

@@ -24,7 +24,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
-import pandas as pd
 
 
 # ------------------------------------------------------------
@@ -61,6 +60,21 @@ REQUIRED_COLUMNS = {
 }
 
 # ------------------------------------------------------------
+# CARREGAMENTO SOB DEMANDA DO PANDAS
+# ------------------------------------------------------------
+_PANDAS = None
+
+
+def _get_pandas():
+    """Importa pandas somente na primeira operação que realmente precisa dele."""
+    global _PANDAS
+    if _PANDAS is None:
+        import pandas as pd
+        _PANDAS = pd
+    return _PANDAS
+
+
+# ------------------------------------------------------------
 # CONVERSÕES
 # ------------------------------------------------------------
 def to_float_ptbr(valor) -> Optional[float]:
@@ -73,6 +87,11 @@ def to_float_ptbr(valor) -> Optional[float]:
     - '20,33 BRL' -> 20.33
     - vazio / NaN -> None
     """
+
+    # O baseline frequentemente não tem mês novo. Importamos pandas apenas
+    # quando algum arquivo realmente precisa ser convertido, evitando seu
+    # custo de inicialização nos dias em que todos os meses já existem.
+    pd = _get_pandas()
 
     if valor is None or (
         isinstance(valor, float)
@@ -261,7 +280,8 @@ def read_material_excel(
     Lê um Materiais*.xlsx e valida sua estrutura.
     """
 
-    df = pd.read_excel(file_path)
+    # A leitura do Excel é o primeiro ponto que realmente precisa do pandas.
+    df = _get_pandas().read_excel(file_path)
 
     validate_columns(
         df,

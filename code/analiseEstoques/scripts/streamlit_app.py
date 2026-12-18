@@ -836,20 +836,54 @@ def _load_eficiencia_hierarquia_mast(
         )
 
         # ------------------------------------------------------------
-        # 6) Hierarquia comercial oficial por material.
+        # 6) Hierarquia comercial dos materiais presentes no período.
         # ------------------------------------------------------------
-        df_dim = pd.read_sql_query(
-            """
-            SELECT
-                material,
-                bu,
-                diretoria,
-                segmento,
-                centro_lucro,
-                centro_custo
-            FROM dim_material
-            """,
-            con,
+        # Inclui as três origens: um material pode aparecer somente
+        # no baseline, no saldo atual ou nos movimentos do mês.
+        materiais_periodo = pd.concat(
+            [df_base["material"], df_atual["material"], df_mov["material"]],
+            ignore_index=True,
+        )
+        codigos = materiais_periodo.dropna().unique().tolist()
+
+        colunas_dim = [
+            "material",
+            "bu",
+            "diretoria",
+            "segmento",
+            "centro_lucro",
+            "centro_custo",
+        ]
+        select_dim = f"SELECT {', '.join(colunas_dim)} FROM dim_material"
+        partes_dim = []
+
+        # Consulta por chave primária em lotes, sem ler a dimensão inteira.
+        tamanho_lote = 500
+        for inicio in range(0, len(codigos), tamanho_lote):
+            lote = codigos[inicio:inicio + tamanho_lote]
+            parametros = ", ".join("?" for _ in lote)
+            parte = pd.read_sql_query(
+                f"{select_dim} WHERE material IN ({parametros})",
+                con,
+                params=lote,
+            )
+            if not parte.empty:
+                partes_dim.append(parte)
+
+        # Preserva o comportamento anterior do merge do pandas caso
+        # existam chaves nulas nas origens e na dimensão.
+        if materiais_periodo.isna().any():
+            parte_nula = pd.read_sql_query(
+                f"{select_dim} WHERE material IS NULL",
+                con,
+            )
+            if not parte_nula.empty:
+                partes_dim.append(parte_nula)
+
+        df_dim = (
+            pd.concat(partes_dim, ignore_index=True)
+            if partes_dim
+            else pd.DataFrame(columns=colunas_dim)
         )
 
     # ------------------------------------------------------------
@@ -2443,7 +2477,15 @@ def run():
         baseline_val = row.get("val_base_total", None)
         saidas_val_mes = row.get("saidas_reais_val_mes", None)
 
-        if baseline_val not in (None, 0) and saidas_val_mes is not None:
+        # Só calcula o restante com baseline positivo e saídas válidas.
+        # Zero de saídas é um valor válido; None e NaN não são.
+        if (
+            pd.notna(baseline_val)
+            and pd.notna(saidas_val_mes)
+            and np.isfinite(float(baseline_val))
+            and np.isfinite(float(saidas_val_mes))
+            and float(baseline_val) > 0
+        ):
             eficiencia_baseline = float(saidas_val_mes) / float(baseline_val)
             baseline_restante = max(0.0, float(baseline_val) - float(saidas_val_mes))
             eficiencia_extra = max(0.0, float(saidas_val_mes) - float(baseline_val))
@@ -2451,6 +2493,8 @@ def run():
             eficiencia_baseline = None
             baseline_restante = None
             eficiencia_extra = None
+
+        baseline_atingido = baseline_restante == 0.0
 
         e1, e2, e3, e4, e5 = st.columns(5)
         e1.metric("Baseline inicial (R$)", f"{baseline_val:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".") if baseline_val is not None else "NA")
@@ -2989,7 +3033,10 @@ def run():
         except Exception:
             dias_uteis_restantes = None
 
-        if baseline_restante not in (None, 0) and dias_uteis_restantes not in (None, 0):
+        # Baseline atingido não exige ritmo adicional, mesmo sem dias restantes.
+        if baseline_atingido:
+            ritmo_necessario = 0.0
+        elif baseline_restante is not None and dias_uteis_restantes not in (None, 0):
             ritmo_necessario = baseline_restante / dias_uteis_restantes
         else:
             ritmo_necessario = None
@@ -3010,11 +3057,18 @@ def run():
             ritmo_atual = float(saidas_val_mes) / float(dias_uteis_decorridos)
         else:
             ritmo_atual = None
-
-        if baseline_restante not in (None, 0) and ritmo_atual not in (None, 0) and dias_uteis_restantes not in (None, 0):
+        # Se o baseline já foi atingido, não há restante a projetar.
+        if baseline_atingido:
+            baseline_restante_proj_fechamento = 0.0
+        elif (
+            baseline_restante is not None
+            and ritmo_atual not in (None, 0)
+            and dias_uteis_restantes not in (None, 0)
+        ):
             baseline_restante_proj_fechamento = max(
                 0.0,
-                float(baseline_restante) - float(ritmo_atual) * float(dias_uteis_restantes)
+                float(baseline_restante)
+                - float(ritmo_atual) * float(dias_uteis_restantes),
             )
         else:
             baseline_restante_proj_fechamento = None
@@ -3051,6 +3105,9 @@ def run():
                 f"{baseline_restante_proj_fechamento:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
                 if baseline_restante_proj_fechamento is not None else "NA"
             )
+
+            if baseline_atingido:
+                st.success("Baseline já atingido.")
 
             df_mb_d = load_mb51_diario_real_mes(
                 db_path,

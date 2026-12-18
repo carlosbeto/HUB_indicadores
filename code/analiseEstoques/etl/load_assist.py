@@ -20,6 +20,8 @@ MAPA_PROCESSAMENTO = {
     "TRATATIVA DIFERENCIADA": "TRATATIVA DIFERENCIADA",
     "TESTE CONSERTO": "TESTE CONSERTO",
     "REPARO": "REPARO",
+    # No HUB, o rótulo numerado conta na mesma categoria de REPARO.
+    "04 - REPARO": "REPARO",
     "CANIBALIZACAO": "CANIBALIZAÇÃO",
     "TESTE": "TESTE",
 }
